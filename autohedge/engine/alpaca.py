@@ -9,7 +9,7 @@ gate refuses option proposals.
 import json
 import os
 import re
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from decimal import ROUND_DOWN, ROUND_UP, Decimal
 from typing import Any, Iterable
 
@@ -179,7 +179,7 @@ class AlpacaPaper:
             "symbols": ",".join(symbols),
             "timeframe": "1Day",
             "start": start.isoformat(),
-            "end": (end + timedelta(days=1)).isoformat(),
+            "end": end.isoformat(),  # includes that day
             "adjustment": "all",
             "feed": "sip",
             "limit": "10000",

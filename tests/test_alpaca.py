@@ -147,8 +147,11 @@ class FakeAlpaca:
         )
         day = date.fromisoformat(params["start"])
         end = date.fromisoformat(params["end"])
+        if end >= self.now.date():
+            # What the free plan does when the range reaches today.
+            return 403, {"message": "subscription does not permit"}
         days = []
-        while day < end:
+        while day <= end:
             if is_trading_day(day):
                 days.append(day)
             day += timedelta(days=1)
