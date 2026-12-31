@@ -89,6 +89,24 @@ graph TD
 
 ---
 
+## Trading engine (stocks and options)
+
+`autohedge.engine` turns trade proposals into orders. Agents may propose, but only plain code can approve, size and place a trade. It runs on a simulated broker today and is not connected to a real one yet.
+
+```bash
+python -m autohedge.engine.demo   # needs no account, keys or money
+```
+
+- **Limits** live in [`autohedge/engine/limits.toml`](autohedge/engine/limits.toml). Agents have no way to change them.
+- **`Engine.submit(proposal)`** checks a proposal against every limit, picks the quantity, and places the entry order. A refusal lists every reason.
+- **`Engine.tick()`** closes trades at their stop, target or approaching expiry. It also halts and closes everything if the account falls too far from its peak. Call it about once a minute while the market is open.
+- **`Engine.halt(reason)`** is the kill switch, and `Engine.resume()` lifts it.
+- **The journal** records every proposal, refusal and order, and cannot be edited.
+
+Use an account that only the engine trades in. If the broker holds something the engine did not buy, it opens no new trades.
+
+---
+
 ## Contributing
 
 Contributions are welcome. See [Contributing Guidelines](CONTRIBUTING.md) for details.
