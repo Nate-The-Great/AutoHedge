@@ -35,6 +35,15 @@ httpx = "*"
 solders = "*"
 yfinance = "*"
 python-dotenv = "*"
+tomli = { version = "*", python = "<3.11" }
+tzdata = "*"
+
+[tool.poetry.group.test.dependencies]
+pytest = "*"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
 
 
 [tool.poetry.group.lint.dependencies]

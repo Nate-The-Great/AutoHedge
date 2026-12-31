@@ -1,0 +1,32 @@
+# Risk limits for the trading engine. Only a person should edit this file.
+# Fractions are of account equity: 0.01 is 1%.
+
+# Most one trade may lose, measured to its stop (stocks) or in full (options).
+max_loss_per_trade = 0.01
+
+# Most that all open options trades together may lose.
+max_open_options_risk = 0.10
+
+# Largest total position in any one stock.
+max_stock_position = 0.10
+
+# Loss since the previous close that stops new trades for the day.
+max_daily_loss = 0.02
+
+# Drop from the account's peak that closes everything and halts trading
+# until a person calls resume().
+max_drawdown = 0.10
+
+# Options are never opened, and are always closed, with this many trading
+# days or fewer left before expiry.
+close_options_days_before_expiry = 5
+
+# Widest bid-ask spread allowed, as a fraction of the mid price.
+max_stock_spread = 0.005
+max_option_spread = 0.10
+
+# How far past the current market price a limit price may be.
+max_price_through_market = 0.01
+
+# Quotes older than this many seconds are not trusted.
+max_quote_age_seconds = 60

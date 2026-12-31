@@ -7,3 +7,8 @@ uvicorn
 requests
 httpx
 solders
+python-dotenv
+rich
+yfinance
+tzdata
+tomli; python_version < "3.11"
