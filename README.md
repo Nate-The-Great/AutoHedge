@@ -105,6 +105,13 @@ python -m autohedge.engine.run          # also: status, halt, resume
 
 It follows one simple rule on six large index funds: hold a fund while it is above its 200-day average. The program has to keep running, because it watches the stops itself.
 
+To run it all the time on an Ubuntu or Debian server, use the setup script. It asks for the keys, installs only what the engine needs, and restarts the program after a crash or reboot. Run it again to update.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Nate-The-Great/AutoHedge/main/deploy/setup.sh -o setup.sh
+sudo bash setup.sh
+```
+
 - **Limits** live in [`autohedge/engine/limits.toml`](autohedge/engine/limits.toml). Agents have no way to change them.
 - **`Engine.submit(proposal)`** checks a proposal against every limit, picks the quantity, and places the entry order. A refusal lists every reason.
 - **`Engine.tick()`** closes trades at their stop, target or approaching expiry. It also halts and closes everything if the account falls too far from its peak. Call it about once a minute while the market is open.

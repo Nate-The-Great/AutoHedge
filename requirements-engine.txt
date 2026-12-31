@@ -1,0 +1,8 @@
+# All that `python -m autohedge.engine.run` needs. The AI agents need
+# requirements.txt as well.
+httpx
+loguru
+pydantic>=2.7
+python-dotenv
+tzdata
+tomli; python_version < "3.11"
