@@ -192,6 +192,19 @@ class Store:
             ).fetchone()
         return row is not None
 
+    def last_exit(self, id_prefix: str) -> datetime | None:
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT at, data FROM journal "
+                "WHERE kind = 'trade_finished' "
+                "AND substr(trade_id, 1, ?) = ? ORDER BY id DESC",
+                (len(id_prefix), id_prefix),
+            ).fetchall()
+        for at, data in rows:
+            if json.loads(data)["filled"]:
+                return datetime.fromisoformat(at)
+        return None
+
     # Trades and orders
 
     def add_trade(

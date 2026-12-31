@@ -91,11 +91,19 @@ graph TD
 
 ## Trading engine (stocks and options)
 
-`autohedge.engine` turns trade proposals into orders. Agents may propose, but only plain code can approve, size and place a trade. It runs on a simulated broker today and is not connected to a real one yet.
+`autohedge.engine` turns trade proposals into orders. Agents may propose, but only plain code can approve, size and place a trade. It runs on a simulated broker or an Alpaca paper account, and cannot reach a live account.
 
 ```bash
 python -m autohedge.engine.demo   # needs no account, keys or money
 ```
+
+To trade stocks on an [Alpaca paper account](https://docs.alpaca.markets/us/docs/paper-trading), put its keys in `.env` as `ALPACA_PAPER_KEY_ID` and `ALPACA_PAPER_SECRET_KEY`, then:
+
+```bash
+python -m autohedge.engine.run          # also: status, halt, resume
+```
+
+It follows one simple rule on six large index funds: hold a fund while it is above its 200-day average. The program has to keep running, because it watches the stops itself.
 
 - **Limits** live in [`autohedge/engine/limits.toml`](autohedge/engine/limits.toml). Agents have no way to change them.
 - **`Engine.submit(proposal)`** checks a proposal against every limit, picks the quantity, and places the entry order. A refusal lists every reason.
