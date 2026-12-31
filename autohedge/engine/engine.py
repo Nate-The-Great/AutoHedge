@@ -4,6 +4,7 @@ broker: agents hand in proposals and never hold a broker connection.
 """
 
 from collections import Counter
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Callable, Mapping
@@ -38,6 +39,14 @@ from autohedge.engine.store import Store, StoredOrder, Trade
 
 # How long an order may be missing at the broker before it counts as lost.
 LOST_ORDER_AFTER = timedelta(minutes=5)
+
+
+@dataclass(frozen=True)
+class Status:
+    account: Account
+    trades: tuple[Trade, ...]
+    halt_reason: str | None
+    reconciled: bool
 
 
 class Engine:
@@ -114,6 +123,13 @@ class Engine:
         self._send(order, proposal.id)
         return decision
 
+    def open_trades(self) -> list[Trade]:
+        return self._store.open_trades()
+
+    def last_exit(self, id_prefix: str) -> datetime | None:
+        """When a trade that really held something last ended."""
+        return self._store.last_exit(id_prefix)
+
     # What the scheduler calls
 
     def tick(self) -> None:
@@ -143,7 +159,29 @@ class Engine:
                 self._manage(trade, halt, now)
         self._is_reconciled(now)
 
+    def log_day_end(self) -> None:
+        """Journal the day's result, and whether the records still match."""
+        status = self.status()
+        self._store.log(
+            self._clock(),
+            "day_end",
+            equity=status.account.equity,
+            reconciled=status.reconciled,
+            positions=self._broker.positions(),
+        )
+
     # What a person calls
+
+    def status(self) -> Status:
+        now = self._clock()
+        self._sync_orders(now)
+        halt = self._store.get("halt")
+        return Status(
+            account=self._broker.account(),
+            trades=tuple(self._store.open_trades()),
+            halt_reason=halt["reason"] if halt else None,
+            reconciled=self._is_reconciled(now),
+        )
 
     def halt(self, reason: str, close_positions: bool = True) -> None:
         """The kill switch. Takes effect now and survives a restart."""
