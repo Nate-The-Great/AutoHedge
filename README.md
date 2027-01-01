@@ -105,6 +105,8 @@ python -m autohedge.engine.run          # also: status, halt, resume
 
 It follows one simple rule on six large index funds: hold a fund while it is above its 200-day average. The program has to keep running, because it watches the stops itself.
 
+Add `--strategy options` to trade options instead. It buys a call spread on SPY, QQQ or IWM when the trend is up and a put spread when it is down, and closes at half of the largest possible loss or gain. Use a separate paper account and a separate `--db` file for it, because each running program must be the only one trading in its account.
+
 To run it all the time on an Ubuntu or Debian server, use the setup script. It asks for the keys, installs only what the engine needs, and restarts the program after a crash or reboot. Run it again to update.
 
 ```bash

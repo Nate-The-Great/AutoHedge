@@ -2,13 +2,14 @@
 Alpaca paper trading. The paper address is fixed on purpose: this module
 cannot reach a live account, whatever keys it is given.
 
-Stocks and ETFs only for now. Option symbols get no quotes here, so the risk
-gate refuses option proposals.
+Option prices on the free plan are "indicative": close to the real market's
+quotes, but not the same.
 """
 
 import json
 import os
 import re
+from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import ROUND_DOWN, ROUND_UP, Decimal
 from typing import Any, Iterable
@@ -28,6 +29,7 @@ from autohedge.engine.models import (
 
 PAPER_URL = "https://paper-api.alpaca.markets/v2"
 DATA_URL = "https://data.alpaca.markets/v2"
+OPTIONS_DATA_URL = "https://data.alpaca.markets/v1beta1/options"
 
 _STOCK = re.compile(r"^[A-Z]{1,5}(\.[A-Z])?$")
 
@@ -41,6 +43,13 @@ _FINAL = {
 }
 # Alpaca looked at the order and said no. Other errors leave it unknown.
 _REFUSED = {400, 403, 422}
+
+
+@dataclass(frozen=True)
+class Contract:
+    expiry: date
+    strike: Decimal
+    open_interest: int
 
 
 class AlpacaPaper:
@@ -99,14 +108,22 @@ class AlpacaPaper:
         }
 
     def quotes(self, symbols: Iterable[str]) -> dict[str, Quote]:
-        stocks = sorted(s for s in symbols if _STOCK.match(s))
-        if not stocks:
-            return {}
-        raw = self._get(
-            f"{DATA_URL}/stocks/quotes/latest",
-            symbols=",".join(stocks),
-            feed="iex",
-        )
+        symbols = sorted(symbols)
+        stocks = [s for s in symbols if _STOCK.match(s)]
+        options = [s for s in symbols if not _STOCK.match(s)]
+        raw: dict[str, Any] = {}
+        if stocks:
+            raw |= self._get(
+                f"{DATA_URL}/stocks/quotes/latest",
+                symbols=",".join(stocks),
+                feed="iex",
+            )["quotes"]
+        if options:
+            raw |= self._get(
+                f"{OPTIONS_DATA_URL}/quotes/latest",
+                symbols=",".join(options),
+                feed="indicative",
+            )["quotes"]
         # Orders are priced in whole cents, so round against ourselves.
         return {
             symbol: Quote(
@@ -114,25 +131,42 @@ class AlpacaPaper:
                 ask=Decimal(q["ap"]).quantize(CENT, ROUND_UP),
                 at=_timestamp(q["t"]),
             )
-            for symbol, q in raw["quotes"].items()
+            for symbol, q in raw.items()
         }
 
     def submit(self, order: Order) -> OrderState:
-        [leg] = order.legs
-        if leg.kind != "stock":
-            raise ValueError("options are not supported here yet")
-        response = self._http.post(
-            f"{PAPER_URL}/orders",
-            json={
+        body: dict[str, Any] = {
+            "qty": str(order.qty),
+            "type": "limit",
+            "time_in_force": "day",
+            "client_order_id": order.client_id,
+        }
+        if len(order.legs) == 1:
+            [leg] = order.legs
+            body |= {
                 "symbol": leg.symbol,
                 "side": leg.side.value,
-                "qty": str(order.qty),
-                "type": "limit",
                 "limit_price": str(abs(order.limit_price)),
-                "time_in_force": "day",
-                "client_order_id": order.client_id,
-            },
-        )
+            }
+        else:
+            # Alpaca signs a spread's price as we do: a credit is negative.
+            effect = "close" if order.closing else "open"
+            body |= {
+                "order_class": "mleg",
+                "limit_price": str(order.limit_price),
+                "legs": [
+                    {
+                        "symbol": leg.symbol,
+                        "ratio_qty": "1",
+                        "side": leg.side.value,
+                        "position_intent": (
+                            f"{leg.side.value}_to_{effect}"
+                        ),
+                    }
+                    for leg in order.legs
+                ],
+            }
+        response = self._http.post(f"{PAPER_URL}/orders", json=body)
         if response.status_code in _REFUSED:
             # A repeated client_order_id is also refused, in which case the
             # first order is the one that counts.
@@ -166,6 +200,46 @@ class AlpacaPaper:
             response.raise_for_status()
 
     # Data for strategies
+
+    def option_contracts(
+        self,
+        underlying: str,
+        right: str,
+        expiry: tuple[date, date],
+        strike: tuple[Decimal, Decimal],
+    ) -> list[Contract]:
+        """Contracts that can be traded, within both ranges."""
+        params = {
+            "underlying_symbols": underlying,
+            "status": "active",
+            "type": right,
+            "expiration_date_gte": expiry[0].isoformat(),
+            "expiration_date_lte": expiry[1].isoformat(),
+            "strike_price_gte": str(strike[0]),
+            "strike_price_lte": str(strike[1]),
+            "limit": "1000",
+        }
+        found = []
+        while True:
+            raw = self._get(
+                f"{PAPER_URL}/options/contracts", **params
+            )
+            found += [
+                Contract(
+                    expiry=date.fromisoformat(c["expiration_date"]),
+                    strike=Decimal(c["strike_price"]),
+                    open_interest=int(c.get("open_interest") or 0),
+                )
+                for c in raw["option_contracts"]
+                # Skip contracts changed by a split or merger, which do not
+                # stand for 100 ordinary shares.
+                if c["tradable"]
+                and c["size"] == "100"
+                and c["root_symbol"] == underlying
+            ]
+            if not raw.get("next_page_token"):
+                return found
+            params["page_token"] = raw["next_page_token"]
 
     def daily_closes(
         self, symbols: Iterable[str], start: date, end: date
@@ -227,10 +301,18 @@ def _timestamp(text: str) -> datetime:
 
 
 def _order_state(raw: dict[str, Any]) -> OrderState:
-    sign = 1 if raw["side"] == "buy" else -1
+    # A spread reports its price by leg; a simple order is its own only leg.
+    price = sum(
+        (
+            (1 if leg["side"] == "buy" else -1)
+            * Decimal(leg["filled_avg_price"] or ZERO)
+            for leg in raw.get("legs") or [raw]
+        ),
+        ZERO,
+    )
     return OrderState(
         client_id=raw["client_order_id"],
         status=_FINAL.get(raw["status"], OrderStatus.OPEN),
         filled_qty=int(Decimal(raw["filled_qty"] or 0)),
-        avg_price=sign * Decimal(raw["filled_avg_price"] or ZERO),
+        avg_price=price,
     )

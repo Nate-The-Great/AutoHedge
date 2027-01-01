@@ -6,6 +6,7 @@ and a journal that can only be added to.
 import json
 import sqlite3
 import threading
+from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
@@ -49,6 +50,12 @@ CREATE TABLE IF NOT EXISTS orders (
     spec TEXT NOT NULL,
     state TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS exercises (
+    trade_id TEXT NOT NULL REFERENCES trades (id),
+    at TEXT NOT NULL,
+    changes TEXT NOT NULL,
+    cash TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
 
@@ -73,12 +80,21 @@ class StoredOrder:
 
 
 @dataclass(frozen=True)
+class Exercise:
+    """Options that left the account by assignment, exercise or expiry."""
+
+    changes: dict[str, int]  # change in the quantity held, by symbol
+    cash: Decimal
+
+
+@dataclass(frozen=True)
 class Trade:
     id: str
     proposal: Proposal
     decision: Decision
     closing_reason: str | None
     orders: tuple[StoredOrder, ...]
+    exercises: tuple[Exercise, ...] = ()
 
     @property
     def entry(self) -> StoredOrder:
@@ -89,27 +105,41 @@ class Trade:
         return tuple(o for o in self.orders if o.purpose == "exit")
 
     @property
+    def holdings(self) -> dict[str, int]:
+        """Signed quantity held for this trade, by symbol."""
+        held: Counter[str] = Counter()
+        for o in self.orders:
+            for leg in o.spec.legs:
+                held[leg.symbol] += leg.side.sign * o.state.filled_qty
+        for e in self.exercises:
+            held.update(e.changes)
+        return {symbol: qty for symbol, qty in held.items() if qty}
+
+    @property
     def open_qty(self) -> int:
-        return self.entry.state.filled_qty - sum(
-            o.state.filled_qty for o in self.exits
+        """Shares or contracts of the original position still held."""
+        held = self.holdings
+        return max(
+            abs(held.get(leg.symbol, 0)) for leg in self.proposal.legs
         )
 
     @property
     def finished(self) -> bool:
-        return self.open_qty == 0 and not any(
+        return not self.holdings and not any(
             o.live for o in self.orders
         )
 
     @property
     def realized_pnl(self) -> Decimal:
-        # An exit's signed price is the opposite of the value it realised.
-        return self.proposal.multiplier * sum(
+        """Cash in minus cash out. Final once the trade is finished."""
+        return sum(
             (
-                o.state.filled_qty
-                * (-o.state.avg_price - self.entry.state.avg_price)
-                for o in self.exits
+                -o.state.avg_price
+                * o.state.filled_qty
+                * o.spec.multiplier
+                for o in self.orders
             ),
-            Decimal(0),
+            sum((e.cash for e in self.exercises), Decimal(0)),
         )
 
 
@@ -247,6 +277,20 @@ class Store:
                 (state.model_dump_json(), state.client_id),
             )
 
+    def add_exercise(
+        self, trade_id: str, at: datetime, exercise: Exercise
+    ) -> None:
+        with self.transaction():
+            self._db.execute(
+                "INSERT INTO exercises VALUES (?, ?, ?, ?)",
+                (
+                    trade_id,
+                    at.isoformat(),
+                    json.dumps(exercise.changes),
+                    str(exercise.cash),
+                ),
+            )
+
     def set_closing(self, trade_id: str, reason: str) -> None:
         with self.transaction():
             self._db.execute(
@@ -282,6 +326,15 @@ class Store:
                         state=OrderState.model_validate_json(row[4]),
                     )
                 )
+            exercises: dict[str, list[Exercise]] = {}
+            for trade_id, changes, cash in self._db.execute(
+                "SELECT e.trade_id, e.changes, e.cash FROM exercises"
+                " e JOIN trades t ON t.id = e.trade_id WHERE"
+                " t.closed = 0"
+            ):
+                exercises.setdefault(trade_id, []).append(
+                    Exercise(json.loads(changes), Decimal(cash))
+                )
         return [
             Trade(
                 id=trade_id,
@@ -289,6 +342,7 @@ class Store:
                 decision=Decision.model_validate_json(decision),
                 closing_reason=reason,
                 orders=tuple(orders[trade_id]),
+                exercises=tuple(exercises.get(trade_id, ())),
             )
             for trade_id, proposal, decision, reason in trades
         ]
