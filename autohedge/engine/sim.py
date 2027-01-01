@@ -10,6 +10,7 @@ from autohedge.engine.models import (
     OPTION_MULTIPLIER,
     ZERO,
     Account,
+    OptionLeg,
     Order,
     OrderState,
     OrderStatus,
@@ -48,6 +49,22 @@ class SimBroker:
             bid=Decimal(bid), ask=Decimal(ask), at=self._clock()
         )
         self._match()
+
+    def exercise(self, leg: OptionLeg, qty: int) -> None:
+        """
+        ``qty`` contracts are exercised, by us if held or against us if
+        sold. Only the resulting positions show it, as at a real broker.
+        """
+        sign = 1 if self._held[leg.symbol] > 0 else -1
+        direction = 1 if leg.right == "call" else -1
+        shares = sign * direction * qty * OPTION_MULTIPLIER
+        self._held[leg.symbol] -= sign * qty
+        self._held[leg.underlying] += shares
+        self._multiplier[leg.underlying] = 1
+        self.cash -= shares * leg.strike
+
+    def expire_worthless(self, symbol: str) -> None:
+        del self._held[symbol]
 
     def end_day(self) -> None:
         for client_id in self._orders:
@@ -123,8 +140,8 @@ class SimBroker:
                 continue
             left = order.qty - state.filled_qty
             qty = min(left, self.max_fill or left)
+            per = order.multiplier
             for leg in order.legs:
-                per = OPTION_MULTIPLIER if leg.kind == "option" else 1
                 self._multiplier[leg.symbol] = per
                 self._held[leg.symbol] += leg.side.sign * qty
             self.cash -= price * qty * per

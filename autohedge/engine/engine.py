@@ -14,6 +14,7 @@ from pydantic import ValidationError
 
 from autohedge.engine.broker import Broker
 from autohedge.engine.calendar import trading_date, trading_days_until
+from autohedge.engine.exercise import explain
 from autohedge.engine.gate import (
     Context,
     daily_loss_hit,
@@ -26,10 +27,13 @@ from autohedge.engine.models import (
     ZERO,
     Account,
     Decision,
+    Leg,
     Order,
     OrderStatus,
     Proposal,
     Quote,
+    Side,
+    StockLeg,
     age_seconds,
     market_price,
     mid_value,
@@ -141,6 +145,7 @@ class Engine:
         self._sync_orders(now)
         account = self._broker.account()
         self._check_drawdown(account, now)
+        self._is_reconciled(now)
         halt = self._store.get("halt")
         stop_entries = bool(halt) or daily_loss_hit(
             account, self._limits
@@ -282,12 +287,12 @@ class Engine:
 
     def _is_reconciled(self, now: datetime) -> bool:
         """Do the broker's positions match what the engine thinks it holds?"""
-        expected: Counter[str] = Counter()
-        for t in self._store.open_trades():
-            for leg in t.proposal.legs:
-                expected[leg.symbol] += leg.side.sign * t.open_qty
-        ours = {k: v for k, v in expected.items() if v}
+        ours = self._expected_positions()
         theirs = self._broker.positions()
+        if ours != theirs and self._record_exercises(
+            ours, theirs, now
+        ):
+            ours = self._expected_positions()
         if ours == theirs:
             self._alert("positions", None, now)
             return True
@@ -297,6 +302,51 @@ class Engine:
             now,
         )
         return False
+
+    def _expected_positions(self) -> dict[str, int]:
+        total: Counter[str] = Counter()
+        for t in self._store.open_trades():
+            total.update(t.holdings)
+        return {symbol: qty for symbol, qty in total.items() if qty}
+
+    def _record_exercises(
+        self,
+        ours: dict[str, int],
+        theirs: dict[str, int],
+        now: datetime,
+    ) -> bool:
+        """Record assignments and expiries, and close what they leave."""
+        difference = Counter(theirs)
+        difference.subtract(ours)
+        found = False
+        with self._store.transaction():
+            for trade in self._store.open_trades():
+                if not trade.proposal.is_option:
+                    continue
+                underlying = trade.proposal.legs[0].underlying
+                exercise = explain(
+                    trade,
+                    difference,
+                    trading_date(now),
+                    self._broker.quotes([underlying]).get(underlying),
+                )
+                if exercise is None:
+                    continue
+                found = True
+                difference.subtract(exercise.changes)
+                self._store.add_exercise(trade.id, now, exercise)
+                self._store.log(
+                    now,
+                    "options_exercised_or_expired",
+                    trade.id,
+                    changes=exercise.changes,
+                    cash=exercise.cash,
+                )
+                if not trade.closing_reason:
+                    self._start_closing(
+                        trade.id, "options exercised or expired", now
+                    )
+        return found
 
     # Orders
 
@@ -380,7 +430,7 @@ class Engine:
     def _manage(
         self, trade: Trade, halt: dict | None, now: datetime
     ) -> None:
-        if trade.open_qty == 0 and not any(
+        if not trade.holdings and not any(
             o.live for o in trade.exits
         ):
             return
@@ -388,12 +438,16 @@ class Engine:
         quotes = {
             k: q
             for k, q in self._broker.quotes(
-                {leg.symbol for leg in p.legs}
+                {leg.symbol for leg in p.legs} | set(trade.holdings)
             ).items()
             if abs(age_seconds(q, now))
             <= self._limits.max_quote_age_seconds
         }
-        value = mid_value(p.legs, quotes)
+        # After an exercise only what is left needs a price.
+        value = mid_value(
+            self._what_to_close(trade) if trade.exercises else p.legs,
+            quotes,
+        )
         self._alert(
             f"quotes:{trade.id}",
             (
@@ -446,11 +500,15 @@ class Engine:
     def _work_exit(
         self, trade: Trade, quotes: dict[str, Quote], now: datetime
     ) -> None:
-        price = self._exit_price(trade.proposal, quotes)
+        legs = self._what_to_close(trade)
         for order in trade.exits:
             if not order.live:
                 continue
-            if order.spec.limit_price >= price:
+            if (
+                order.spec.legs == legs
+                and order.spec.limit_price
+                >= self._exit_price(trade.proposal, legs, quotes)
+            ):
                 return  # still priced to fill
             self._cancel(order, now)
 
@@ -461,33 +519,60 @@ class Engine:
                 for t in self._store.open_trades()
                 if t.id == trade.id
             )
-            if any(o.live for o in trade.exits):
+            if not trade.holdings or any(o.live for o in trade.exits):
                 return
-            # Never sell more than the broker says is there, which would
+            legs = self._what_to_close(trade)
+            # Never close more than the broker says is there, which would
             # open a new position in the other direction.
-            held = self._broker.positions()
+            ours, theirs = trade.holdings, self._broker.positions()
             qty = min(
-                trade.open_qty,
-                *(
-                    held.get(leg.symbol, 0) * leg.side.sign
-                    for leg in trade.proposal.legs
-                ),
+                min(
+                    -leg.side.sign * ours.get(leg.symbol, 0),
+                    -leg.side.sign * theirs.get(leg.symbol, 0),
+                )
+                for leg in legs
             )
             if qty <= 0:
                 return
             order = Order(
                 client_id=f"{trade.id}-exit-{len(trade.exits) + 1}",
-                legs=reverse(trade.proposal.legs),
+                legs=legs,
                 qty=qty,
-                limit_price=price,
+                limit_price=self._exit_price(
+                    trade.proposal, legs, quotes
+                ),
+                closing=True,
             )
             self._store.add_order(trade.id, "exit", now, order)
         self._send(order, trade.id)
 
     @staticmethod
-    def _exit_price(p: Proposal, quotes: dict[str, Quote]) -> Decimal:
+    def _what_to_close(trade: Trade) -> tuple[Leg, ...]:
+        """
+        The legs of the next closing order. After an exercise the shares go
+        first: until then, any option still held limits the loss on them.
+        """
+        everything = reverse(trade.proposal.legs)
+        if not trade.exercises:
+            return everything
+        underlying = trade.proposal.legs[0].underlying
+        held = trade.holdings
+        if shares := held.get(underlying):
+            side = Side.SELL if shares > 0 else Side.BUY
+            return (StockLeg(side=side, underlying=underlying),)
+        left = tuple(x for x in everything if x.symbol in held)
+        return left or everything
+
+    @staticmethod
+    def _exit_price(
+        p: Proposal, legs: tuple[Leg, ...], quotes: dict[str, Quote]
+    ) -> Decimal:
         """Price to close now, kept within what the position can be worth."""
-        price = market_price(reverse(p.legs), quotes)
+        price = market_price(legs, quotes)
+        if len(legs) == 1:
+            if legs[0].side is Side.BUY:
+                return price
+            return min(price, -CENT)
         if p.limit_price > 0:
             return min(price, -CENT)
         width = abs(p.legs[0].strike - p.legs[1].strike)

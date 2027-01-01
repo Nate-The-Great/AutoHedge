@@ -2,6 +2,7 @@
 Runs the engine on an Alpaca paper account.
 
     python -m autohedge.engine.run            work through market hours
+    python -m autohedge.engine.run --strategy options
     python -m autohedge.engine.run status     what is held, and any halt
     python -m autohedge.engine.run halt       close everything and stop
     python -m autohedge.engine.run resume     allow trading again
@@ -12,7 +13,7 @@ import time
 from datetime import datetime, timezone
 from datetime import time as clock_time
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Protocol
 
 from loguru import logger
 
@@ -20,6 +21,7 @@ from autohedge.engine.alpaca import AlpacaPaper
 from autohedge.engine.broker import Broker
 from autohedge.engine.calendar import NEW_YORK
 from autohedge.engine.engine import Engine
+from autohedge.engine.spreads import SpreadStrategy
 from autohedge.engine.store import Store
 from autohedge.engine.trend import TrendStrategy
 
@@ -30,9 +32,16 @@ MINUTES_BETWEEN_STRATEGY_RUNS = 15
 STRATEGY_HOURS = clock_time(10), clock_time(15, 30)
 
 
+STRATEGIES = {"funds": TrendStrategy, "options": SpreadStrategy}
+
+
+class Strategy(Protocol):
+    def run(self, engine: Engine, now: datetime) -> None: ...
+
+
 class Runner:
     def __init__(
-        self, broker: Broker, engine: Engine, strategy: TrendStrategy
+        self, broker: Broker, engine: Engine, strategy: Strategy
     ):
         self._broker = broker
         self._engine = engine
@@ -78,9 +87,12 @@ def _print_status(engine: Engine) -> None:
         f" {'yes' if status.reconciled else 'NO'}"
     )
     for trade in status.trades:
-        leg = trade.proposal.legs[0]
+        held = ", ".join(
+            f"{qty} {symbol}"
+            for symbol, qty in trade.holdings.items()
+        )
         print(
-            f"  {trade.id}: {trade.open_qty} {leg.symbol}, "
+            f"  {trade.id}: {held or 'order waiting'}, "
             f"stop {trade.proposal.stop_price}"
         )
 
@@ -101,6 +113,12 @@ def main(
         default="start",
         choices=["start", "status", "halt", "resume"],
     )
+    parser.add_argument(
+        "--strategy",
+        choices=STRATEGIES,
+        default="funds",
+        help="what to trade (default: funds)",
+    )
     parser.add_argument("--db", type=Path, default=DEFAULT_DB)
     args = parser.parse_args(argv)
 
@@ -120,7 +138,9 @@ def main(
     elif args.command == "status":
         _print_status(engine)
     else:
-        runner = Runner(broker, engine, TrendStrategy(broker))
+        runner = Runner(
+            broker, engine, STRATEGIES[args.strategy](broker)
+        )
         logger.info("Paper trading. Press Ctrl+C to stop.")
         try:
             while True:

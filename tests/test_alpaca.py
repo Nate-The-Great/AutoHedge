@@ -11,8 +11,15 @@ import pytest
 from autohedge.engine import Engine, SimBroker, Store
 from autohedge.engine.alpaca import AlpacaPaper, _timestamp
 from autohedge.engine.calendar import NEW_YORK, is_trading_day
-from autohedge.engine.models import Order, OrderStatus, StockLeg
+from autohedge.engine.models import (
+    OptionLeg,
+    Order,
+    OrderStatus,
+    Side,
+    StockLeg,
+)
 from autohedge.engine.run import Runner, main
+from autohedge.engine.spreads import SpreadStrategy
 from autohedge.engine.trend import TrendStrategy, signal
 
 STATUS = {
@@ -34,6 +41,9 @@ class FakeAlpaca:
             {}
         )  # fund -> last close, over a flat history of 100
         self.requests = []
+        self.contracts = []
+        self.listed = {}
+        self.fills = {}
         self.fail = None  # (method, path ending, status code)
         self.client = AlpacaPaper(
             "id", "secret", transport=httpx.MockTransport(self.handle)
@@ -74,17 +84,20 @@ class FakeAlpaca:
             ]
         if path == "/stocks/quotes/latest":
             assert params["feed"] == "iex"
-            quotes = self.sim.quotes(params["symbols"].split(","))
-            stamp = self.now.astimezone(timezone.utc)
+            return 200, {"quotes": self.quotes(params)}
+        if path == "/v1beta1/options/quotes/latest":
+            assert params["feed"] == "indicative"
+            return 200, {"quotes": self.quotes(params)}
+        if path == "/options/contracts":
             return 200, {
-                "quotes": {
-                    s: {
-                        "t": f"{stamp:%Y-%m-%dT%H:%M:%S}.123456789Z",
-                        "bp": q.bid,
-                        "ap": q.ask,
-                    }
-                    for s, q in quotes.items()
-                }
+                "option_contracts": [
+                    c
+                    for c in self.contracts
+                    if c["type"] == params["type"]
+                    and c["underlying_symbol"]
+                    == params["underlying_symbols"]
+                ],
+                "next_page_token": None,
             }
         if path == "/stocks/bars":
             return self.bars(params)
@@ -103,33 +116,78 @@ class FakeAlpaca:
             return 200, {}
         raise AssertionError(f"unexpected request: {path}")
 
+    def quotes(self, params):
+        stamp = self.now.astimezone(timezone.utc)
+        return {
+            s: {
+                "t": f"{stamp:%Y-%m-%dT%H:%M:%S}.123456789Z",
+                "bp": q.bid,
+                "ap": q.ask,
+            }
+            for s, q in self.sim.quotes(
+                params["symbols"].split(",")
+            ).items()
+        }
+
+    def option(self, leg, bid, ask, open_interest=10):
+        """List a contract and give it a price."""
+        self.price(leg.symbol, bid, ask)
+        self.contracts.append({
+            "symbol": leg.symbol,
+            "tradable": True,
+            "size": "100",
+            "root_symbol": leg.underlying,
+            "underlying_symbol": leg.underlying,
+            "type": leg.right,
+            "expiration_date": leg.expiry.isoformat(),
+            "strike_price": str(leg.strike),
+            "open_interest": str(open_interest),
+        })
+        self.listed[leg.symbol] = leg
+
+    def leg(self, side, symbol):
+        if symbol in self.listed:
+            return self.listed[symbol].model_copy(
+                update={"side": Side(side)}
+            )
+        return StockLeg(side=side, underlying=symbol)
+
     def new_order(self, body):
         if body["client_order_id"] in self.orders:
             return 422, {"message": "client_order_id must be unique"}
         assert (
             body["type"] == "limit" and body["time_in_force"] == "day"
         )
-        assert Decimal(body["limit_price"]) > 0
+        spread = body.get("order_class") == "mleg"
+        price = Decimal(body["limit_price"])
+        if spread:
+            legs = body["legs"]
+            for x in legs:
+                assert x["ratio_qty"] == "1"
+                assert x["position_intent"].startswith(
+                    x["side"] + "_to_"
+                )
+        else:
+            legs = [body]
+            assert price > 0
+            price *= 1 if body["side"] == "buy" else -1
         body["id"] = str(uuid4())
         self.orders[body["client_order_id"]] = body
-        sign = 1 if body["side"] == "buy" else -1
         self.sim.submit(
             Order(
                 client_id=body["client_order_id"],
-                legs=(
-                    StockLeg(
-                        side=body["side"], underlying=body["symbol"]
-                    ),
+                legs=tuple(
+                    self.leg(x["side"], x["symbol"]) for x in legs
                 ),
                 qty=int(body["qty"]),
-                limit_price=sign * Decimal(body["limit_price"]),
+                limit_price=price,
             )
         )
         return 200, self.render(body)
 
     def render(self, body):
         state = self.sim.order(body["client_order_id"])
-        return {
+        out = {
             **body,
             "status": STATUS[state.status],
             "filled_qty": str(state.filled_qty),
@@ -139,6 +197,20 @@ class FakeAlpaca:
                 else None
             ),
         }
+        if "legs" in body:
+            out["side"] = ""
+            out["legs"] = [
+                {**x, "filled_avg_price": self.fills.get(x["symbol"])}
+                for x in body["legs"]
+            ]
+            if state.filled_qty and not self.fills:
+                # Alpaca reports each leg's own price.
+                for x, mine in zip(out["legs"], body["legs"]):
+                    q = self.sim._quotes[mine["symbol"]]
+                    x["filled_avg_price"] = str(
+                        q.ask if mine["side"] == "buy" else q.bid
+                    )
+        return out
 
     def bars(self, params):
         """Two pages, to exercise paging."""
@@ -249,10 +321,11 @@ def test_refused_order_is_rejected_but_a_server_error_is_unknown(
             alpaca.client.submit(buy())
 
 
-def test_quotes_round_against_us_and_skip_options(alpaca):
+def test_quotes_round_against_us(alpaca):
     alpaca.price("SPY", "99.985", "100.005")
+    alpaca.price("SPY270319C00600000", "1.00", "1.10")
     quotes = alpaca.client.quotes(["SPY", "SPY270319C00600000"])
-    assert set(quotes) == {"SPY"}
+    assert quotes["SPY270319C00600000"].ask == Decimal("1.10")
     assert quotes["SPY"].bid == Decimal("99.98")
     assert quotes["SPY"].ask == Decimal("100.01")
 
@@ -363,3 +436,104 @@ def test_keys_are_required(monkeypatch):
     monkeypatch.delenv("ALPACA_PAPER_SECRET_KEY", raising=False)
     with pytest.raises(SystemExit, match="ALPACA_PAPER_KEY_ID"):
         AlpacaPaper.from_env()
+
+
+# Options
+
+
+def put(strike, expiry=date(2027, 2, 19)):
+    return OptionLeg(
+        side="buy",
+        underlying="IWM",
+        right="put",
+        strike=Decimal(strike),
+        expiry=expiry,
+    )
+
+
+@pytest.fixture
+def options(alpaca, engine):
+    """IWM at 100 in a downtrend, with two expiries of puts listed."""
+    alpaca.trend = {"IWM": 90}
+    alpaca.price("IWM", "99.99", "100.01")
+    for strike, bid, ask in [
+        ("96", "1.00", "1.02"),
+        ("98", "1.60", "1.62"),
+        ("100", "2.58", "2.60"),
+        ("102", "3.70", "3.74"),
+    ]:
+        alpaca.option(put(strike), bid, ask, open_interest=500)
+        alpaca.option(put(strike, date(2027, 2, 12)), bid, ask)
+    return Runner(
+        alpaca.client, engine, SpreadStrategy(alpaca.client, ["IWM"])
+    )
+
+
+def test_downtrend_buys_a_put_spread_in_the_busiest_expiry(
+    alpaca, engine, options
+):
+    options.run_once(alpaca.now)
+    # Costs 2.60 - 1.60 = 1.00 a share, so $1,000 of risk buys 10.
+    assert alpaca.sim.positions() == {
+        "IWM270219P00100000": 10,
+        "IWM270219P00098000": -10,
+    }
+    [trade] = engine.open_trades()
+    assert trade.decision.strategy == "put_debit_spread"
+    assert (
+        trade.proposal.stop_price,
+        trade.proposal.target_price,
+    ) == (
+        Decimal("0.50"),
+        Decimal("1.50"),
+    )
+    options.run_once(alpaca.now)
+    assert len(alpaca.orders) == 1
+
+
+def test_spread_closes_when_the_trend_reverses(
+    alpaca, engine, options
+):
+    options.run_once(alpaca.now)
+    alpaca.now += timedelta(days=1)
+    alpaca.trend["IWM"] = 110
+    for symbol, q in list(alpaca.sim._quotes.items()):
+        alpaca.price(symbol, q.bid, q.ask)
+    for _ in range(3):
+        options.run_once(alpaca.now)
+    assert alpaca.sim.positions() == {}
+    closing = [
+        o
+        for o in alpaca.orders.values()
+        if "-exit-" in o["client_order_id"]
+    ]
+    assert Decimal(closing[0]["limit_price"]) == Decimal("-0.96")
+    assert {x["position_intent"] for x in closing[0]["legs"]} == {
+        "sell_to_close",
+        "buy_to_close",
+    }
+
+
+def test_no_spread_without_a_trend_or_contracts(alpaca, options):
+    alpaca.trend = {"IWM": 100}
+    options.run_once(alpaca.now)
+    alpaca.now += timedelta(days=1)
+    alpaca.trend = {"IWM": 90}
+    alpaca.contracts = []
+    options.run_once(alpaca.now)
+    assert alpaca.orders == {}
+
+
+def test_spread_price_comes_from_its_legs(alpaca):
+    alpaca.option(put("100"), "2.58", "2.60")
+    alpaca.option(put("98"), "1.60", "1.62")
+    credit = Order(
+        client_id="c",
+        legs=(
+            put("100").model_copy(update={"side": Side.SELL}),
+            put("98"),
+        ),
+        qty=1,
+        limit_price=Decimal("-0.96"),
+    )
+    assert alpaca.client.submit(credit).avg_price == Decimal("-0.96")

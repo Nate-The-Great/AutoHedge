@@ -60,17 +60,55 @@ def previous_trading_day(day: date) -> date:
     return day
 
 
+class TrendSignals:
+    """Each fund's signal from the previous close, worked out once a day."""
+
+    def __init__(self, data: MarketData, funds: Sequence[str]):
+        self._data = data
+        self._funds = tuple(funds)
+        self._latest: tuple[date, Mapping[str, str]] | None = None
+
+    def today(self, today: date) -> Mapping[str, str]:
+        if self._latest and self._latest[0] == today:
+            return self._latest[1]
+        last = previous_trading_day(today)
+        closes = self._data.daily_closes(
+            self._funds,
+            # 200 trading days take about 290 calendar days.
+            start=last - timedelta(days=AVERAGE_DAYS * 2),
+            end=last,
+        )
+        signals = {
+            fund: signal([price for _, price in sorted(days.items())])
+            for fund, days in closes.items()
+            if last in days  # never act on old data
+        }
+        if len(signals) == len(self._funds):
+            self._latest = today, signals
+        return signals
+
+
+def cooling_off(
+    engine: Engine, id_prefix: str, now: datetime
+) -> bool:
+    ended = engine.last_exit(id_prefix)
+    return ended is not None and (
+        trading_days_until(trading_date(ended), trading_date(now))
+        < COOL_OFF_DAYS
+    )
+
+
 class TrendStrategy:
     def __init__(
         self, data: MarketData, funds: Sequence[str] = FUNDS
     ):
         self._data = data
         self._funds = tuple(funds)
-        self._signals: tuple[date, Mapping[str, str]] | None = None
+        self._signals = TrendSignals(data, funds)
 
     def run(self, engine: Engine, now: datetime) -> None:
         """Close funds whose trend has ended and propose new entries."""
-        signals = self._today(trading_date(now))
+        signals = self._signals.today(trading_date(now))
         held = {
             t.proposal.legs[0].underlying: t
             for t in engine.open_trades()
@@ -88,7 +126,9 @@ class TrendStrategy:
             for fund in self._funds
             if signals.get(fund) == "in"
             and fund not in held
-            and not self._cooling_off(engine, fund, now)
+            and not cooling_off(
+                engine, f"trend-{fund.replace('.', '_')}-", now
+            )
         ]
         quotes = self._data.quotes(wanted) if wanted else {}
         for fund in wanted:
@@ -115,33 +155,3 @@ class TrendStrategy:
                     f"{fund} is above its {AVERAGE_DAYS}-day average"
                 ),
             })
-
-    def _today(self, today: date) -> Mapping[str, str]:
-        """Signals from the previous close, worked out once a day."""
-        if self._signals and self._signals[0] == today:
-            return self._signals[1]
-        last = previous_trading_day(today)
-        closes = self._data.daily_closes(
-            self._funds,
-            # 200 trading days take about 290 calendar days.
-            start=last - timedelta(days=AVERAGE_DAYS * 2),
-            end=last,
-        )
-        signals = {
-            fund: signal([price for _, price in sorted(days.items())])
-            for fund, days in closes.items()
-            if last in days  # never act on old data
-        }
-        if len(signals) == len(self._funds):
-            self._signals = today, signals
-        return signals
-
-    @staticmethod
-    def _cooling_off(
-        engine: Engine, fund: str, now: datetime
-    ) -> bool:
-        ended = engine.last_exit(f"trend-{fund.replace('.', '_')}-")
-        return ended is not None and (
-            trading_days_until(trading_date(ended), trading_date(now))
-            < COOL_OFF_DAYS
-        )

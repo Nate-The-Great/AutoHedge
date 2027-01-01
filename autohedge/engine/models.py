@@ -172,6 +172,13 @@ class Order(Record):
     legs: tuple[Leg, ...]
     qty: Annotated[int, Field(gt=0)]
     limit_price: Decimal
+    closing: bool = False
+
+    @property
+    def multiplier(self) -> int:
+        return (
+            OPTION_MULTIPLIER if self.legs[0].kind == "option" else 1
+        )
 
 
 class OrderState(Record):
